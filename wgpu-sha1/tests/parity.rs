@@ -10,11 +10,10 @@ fn gpu() -> Option<&'static GpuSha1> {
         Err(wgpu_sha1::GpuError::NoAdapter) => {
             // Write directly so cargo test shows this even with output capture.
             use std::io::Write;
-            writeln!(
+            let _ = writeln!(
                 std::io::stderr(),
                 "Skipping GPU parity tests because no adapter is available"
-            )
-            .unwrap();
+            );
             None
         }
         Err(e) => panic!("GPU setup failed: {e}"),
