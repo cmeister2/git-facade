@@ -239,3 +239,17 @@ fn single_and_competing_matches_return_a_valid_salt() {
         assert_eq!(digest(result.salt)[..len], target[..len]);
     }
 }
+
+#[test]
+fn fixed_high_digits_match_cpu() {
+    let Some(gpu) = gpu() else { return };
+    for offset in 64..128 {
+        let bytes = make_offset_template(184, offset);
+        let template = GpuTemplate::from_bytes(&bytes, offset);
+        let base = 0x1234_5678_abcd_0000;
+        let target = base + 123;
+        let digest = cpu_sha1(&make_template_with_salt(&bytes, offset, target));
+        let search = gpu.create_prefix_search(&template, &digest, false, 256);
+        assert_eq!(search.find_prefix(base).unwrap().unwrap().salt, target);
+    }
+}
