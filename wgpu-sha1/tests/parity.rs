@@ -3,6 +3,25 @@
 use sha1::{Digest, Sha1};
 use wgpu_sha1::{GpuSha1, GpuTemplate};
 
+fn gpu() -> Option<&'static GpuSha1> {
+    static GPU: std::sync::OnceLock<Option<GpuSha1>> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| match GpuSha1::new() {
+        Ok(gpu) => Some(gpu),
+        Err(wgpu_sha1::GpuError::NoAdapter) => {
+            // Write directly so cargo test shows this even with output capture.
+            use std::io::Write;
+            writeln!(
+                std::io::stderr(),
+                "Skipping GPU parity tests because no adapter is available"
+            )
+            .unwrap();
+            None
+        }
+        Err(e) => panic!("GPU setup failed: {e}"),
+    })
+    .as_ref()
+}
+
 fn cpu_sha1(data: &[u8]) -> [u8; 20] {
     let hash = Sha1::digest(data);
     let mut out = [0u8; 20];
@@ -61,13 +80,7 @@ fn make_offset_template(total_len: usize, salt_offset: usize) -> Vec<u8> {
 
 #[test]
 fn test_sha1_parity_with_template() {
-    let gpu = match GpuSha1::new() {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skipping GPU test (no adapter): {}", e);
-            return;
-        }
-    };
+    let Some(gpu) = gpu() else { return };
 
     let (template_bytes, salt_offset) = make_test_template();
     let gpu_template = GpuTemplate::from_bytes(&template_bytes, salt_offset);
@@ -96,15 +109,18 @@ fn test_sha1_parity_with_template() {
 
 #[test]
 fn test_sha1_parity_varied_salt_offsets() {
-    let gpu = match GpuSha1::new() {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skipping GPU test (no adapter): {}", e);
-            return;
-        }
-    };
+    let Some(gpu) = gpu() else { return };
 
-    let test_salts: &[u64] = &[0, 1, 0x0123456789abcdef, u64::MAX];
+    let test_salts: &[u64] = &[
+        0,
+        1,
+        0xfffffffe,
+        0xffffffff,
+        0x100000000,
+        0x100000001,
+        0x0123456789abcdef,
+        u64::MAX,
+    ];
     let cases = [
         (40, 0),
         (70, 1),
@@ -116,7 +132,9 @@ fn test_sha1_parity_varied_salt_offsets() {
         (276, 191),
     ];
 
-    for (total_len, salt_offset) in cases {
+    // Keep at least one full prefix block and vary each alignment independently.
+    let boundaries = (0..64).flat_map(|offset| (0..64).map(move |len| (192 + len, 64 + offset)));
+    for (total_len, salt_offset) in cases.into_iter().chain(boundaries) {
         let template_bytes = make_offset_template(total_len, salt_offset);
         let gpu_template = GpuTemplate::from_bytes(&template_bytes, salt_offset);
 
@@ -145,13 +163,7 @@ fn test_sha1_parity_varied_salt_offsets() {
 
 #[test]
 fn test_find_prefix_matches_cpu() {
-    let gpu = match GpuSha1::new() {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skipping GPU test (no adapter): {}", e);
-            return;
-        }
-    };
+    let Some(gpu) = gpu() else { return };
 
     let (template_bytes, salt_offset) = make_test_template();
     let gpu_template = GpuTemplate::from_bytes(&template_bytes, salt_offset);
@@ -180,88 +192,32 @@ fn test_find_prefix_matches_cpu() {
 }
 
 #[test]
-fn test_find_prefix_across_u32_salt_boundary() {
-    let gpu = match GpuSha1::new() {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skipping GPU test (no adapter): {}", e);
-            return;
-        }
-    };
-
-    let (template_bytes, salt_offset) = make_test_template();
-    let gpu_template = GpuTemplate::from_bytes(&template_bytes, salt_offset);
-    let salt_base = u64::from(u32::MAX) - 1024;
-    let batch_size = 4096;
-    let target_bytes = make_template_with_salt(&template_bytes, salt_offset, salt_base);
-    let target_digest = cpu_sha1(&target_bytes);
-    let prefix = [target_digest[0]];
-
-    let result = gpu
-        .find_prefix(&gpu_template, &prefix, false, salt_base, batch_size)
-        .expect("GPU find_prefix failed")
-        .expect("GPU should find a one-byte prefix match near u32 boundary");
-
-    assert!(
-        result.salt >= salt_base && result.salt < salt_base + u64::from(batch_size),
-        "salt {:#x} should be within dispatched boundary-crossing batch",
-        result.salt
-    );
-
-    let full_bytes = make_template_with_salt(&template_bytes, salt_offset, result.salt);
-    let cpu_digest = cpu_sha1(&full_bytes);
-    assert_eq!(cpu_digest[0], prefix[0]);
-}
-
-#[test]
-fn test_find_prefix_half_byte() {
-    let gpu = match GpuSha1::new() {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skipping GPU test (no adapter): {}", e);
-            return;
-        }
-    };
-
-    let (template_bytes, salt_offset) = make_test_template();
-    let gpu_template = GpuTemplate::from_bytes(&template_bytes, salt_offset);
-
-    // "887" = 3 hex chars → 1 full byte [0x88] + half byte 0x70 (high nibble 7)
-    // 12 bits → ~4K expected attempts, well within 4M budget
-    let prefix = [0x88, 0x70];
-
-    let result = gpu
-        .find_prefix(&gpu_template, &prefix, true, 0, 4096 * 1024)
-        .expect("GPU find_prefix failed");
-
-    let result = result.expect("GPU should find a half-byte match within 4M salts");
-
-    let full_bytes = make_template_with_salt(&template_bytes, salt_offset, result.salt);
-    let cpu_digest = cpu_sha1(&full_bytes);
-
-    assert_eq!(
-        cpu_digest[0], 0x88,
-        "byte 0 should be 0x88, got {:#04x}",
-        cpu_digest[0]
-    );
-    assert_eq!(
-        cpu_digest[1] & 0xF0,
-        0x70,
-        "high nibble of byte 1 should be 0x7_, got {:#04x}",
-        cpu_digest[1]
-    );
+fn every_prefix_length_across_u32_carry() {
+    let Some(gpu) = gpu() else { return };
+    let offset = 64 + 61;
+    let bytes = make_offset_template(184, offset);
+    let template = GpuTemplate::from_bytes(&bytes, offset);
+    let base = u64::from(u32::MAX) - 111;
+    let digest = |salt| cpu_sha1(&make_template_with_salt(&bytes, offset, salt));
+    let target = digest(base + 200);
+    for digits in 1usize..=40 {
+        let prefix = &target[..digits.div_ceil(2)];
+        let search = gpu.create_prefix_search(&template, prefix, digits % 2 == 1, 257);
+        let hit = search
+            .find_prefix(base)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing {digits}-digit match"));
+        assert!((base..base + 257).contains(&hit.salt));
+        assert_eq!(
+            &hex::encode(digest(hit.salt))[..digits],
+            &hex::encode(target)[..digits]
+        );
+    }
 }
 
 #[test]
 fn single_and_competing_matches_return_a_valid_salt() {
-    let gpu = match GpuSha1::new() {
-        Ok(g) => g,
-        Err(wgpu_sha1::GpuError::NoAdapter) => {
-            eprintln!("skipping GPU test (no adapter)");
-            return;
-        }
-        Err(e) => panic!("{e}"),
-    };
+    let Some(gpu) = gpu() else { return };
     let (bytes, offset) = make_test_template();
     let template = GpuTemplate::from_bytes(&bytes, offset);
     let base = u64::from(u32::MAX) - 2047;
