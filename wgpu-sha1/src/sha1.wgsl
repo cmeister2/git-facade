@@ -348,8 +348,7 @@ fn find_prefix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let state = sha1_of_template(salt_lo, salt_hi, prefix_state_offset);
 
     if check_prefix(state) {
-        let old = atomicCompareExchangeWeak(&result.found, 0u, 1u);
-        if old.exchanged {
+        if atomicExchange(&result.found, 1u) == 0u {
             result.salt_lo = salt_lo;
             result.salt_hi = salt_hi;
         }

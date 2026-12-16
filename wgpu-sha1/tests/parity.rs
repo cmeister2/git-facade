@@ -251,3 +251,36 @@ fn test_find_prefix_half_byte() {
         cpu_digest[1]
     );
 }
+
+#[test]
+fn single_and_competing_matches_return_a_valid_salt() {
+    let gpu = match GpuSha1::new() {
+        Ok(g) => g,
+        Err(wgpu_sha1::GpuError::NoAdapter) => {
+            eprintln!("skipping GPU test (no adapter)");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let (bytes, offset) = make_test_template();
+    let template = GpuTemplate::from_bytes(&bytes, offset);
+    let base = u64::from(u32::MAX) - 2047;
+    let digest = |salt| cpu_sha1(&make_template_with_salt(&bytes, offset, salt));
+    let target = digest(base + 2500);
+    for len in [20, 1] {
+        let matches = (base..base + 4096)
+            .filter(|&salt| digest(salt)[..len] == target[..len])
+            .count();
+        if len == 20 {
+            assert_eq!(matches, 1);
+        } else {
+            assert!(matches > 1);
+        }
+        let result = gpu
+            .find_prefix(&template, &target[..len], false, base, 4096)
+            .unwrap()
+            .expect("known match");
+        assert!((base..base + 4096).contains(&result.salt));
+        assert_eq!(digest(result.salt)[..len], target[..len]);
+    }
+}
