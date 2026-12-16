@@ -8,16 +8,13 @@ use crate::solver::{CommitObject, DigestPrefixSolver, HexPrefix, SolverError, ha
 pub struct SingleThreadedSolver {
     /// Start of the salt range (inclusive).
     pub salt_start: u64,
-    /// End of the salt range (exclusive).
-    pub salt_end: u64,
+    /// Exclusive end. The full search ends one past the largest u64.
+    pub salt_end: u128,
 }
 
 impl Default for SingleThreadedSolver {
     fn default() -> Self {
-        Self {
-            salt_start: 0,
-            salt_end: u64::MAX,
-        }
+        Self::new()
     }
 }
 
@@ -26,15 +23,15 @@ impl SingleThreadedSolver {
     pub fn new() -> Self {
         Self {
             salt_start: 0,
-            salt_end: u64::MAX,
+            salt_end: u128::from(u64::MAX) + 1,
         }
     }
 
-    /// Creates a new solver that searches a specific salt range.
+    /// Creates a new solver that searches the half-open range `salt_start..salt_end`.
     pub fn with_range(salt_start: u64, salt_end: u64) -> Self {
         Self {
             salt_start,
-            salt_end,
+            salt_end: salt_end.into(),
         }
     }
 }
@@ -48,7 +45,9 @@ impl DigestPrefixSolver for SingleThreadedSolver {
         prefix.validate()?;
         let mut tpl = template.clone();
         let hasher = tpl.incremental_hasher();
-        for salt in self.salt_start..self.salt_end {
+        let end = self.salt_end.min(u128::from(u64::MAX) + 1);
+        for salt in u128::from(self.salt_start)..end {
+            let salt = salt as u64;
             tpl.set_salt(salt);
             let digest = hasher.sum(&tpl);
 
@@ -79,6 +78,25 @@ mod tests {
         \n\
         Initial commit\n\
         36abde0100000000";
+
+    #[test]
+    fn full_search_includes_max_but_explicit_end_is_exclusive() {
+        let obj = parse_git_commit_object(RAW_HEADER_AND_BODY_OBJECT.as_bytes()).unwrap();
+        let mut tpl = prepare_template(&obj).unwrap();
+        tpl.set_salt(u64::MAX);
+        let prefix = HexPrefix::full(&tpl.sum().0);
+        let start = u64::MAX - 1;
+        let mut full = SingleThreadedSolver::new();
+        full.salt_start = start;
+        assert_eq!(full.solve(&tpl, &prefix).unwrap().salt, u64::MAX);
+        for start in [start, u64::MAX] {
+            let bounded = SingleThreadedSolver::with_range(start, u64::MAX);
+            assert!(matches!(
+                bounded.solve(&tpl, &prefix),
+                Err(SolverError::ExhaustedSalts)
+            ));
+        }
+    }
 
     #[test]
     fn test_solve_short_prefix() {
