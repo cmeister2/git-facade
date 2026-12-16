@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 use git_facade::commit::parse_git_commit_object;
 use git_facade::digest::HexObjectDigest;
@@ -15,13 +15,30 @@ use git_facade::solver::singlethreaded::SingleThreadedSolver;
 use git_facade::solver::template::prepare_template;
 use git_facade::solver::{CommitObject, DigestPrefixSolver, HexPrefix, has_prefix};
 
-/// Solvers compiled into this binary.
-const SOLVERS: &[&str] = &[
-    "concurrent",
-    "singlethreaded",
+/// Solvers available in this build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Solver {
+    /// Distribute chunks across Rayon workers.
+    Concurrent,
+    /// Search sequentially on one CPU thread.
+    #[value(name = "singlethreaded")]
+    SingleThreaded,
+    /// Search with a compute shader.
     #[cfg(feature = "gpu")]
-    "gpu",
-];
+    Gpu,
+}
+
+impl Solver {
+    /// Initialize the selected solver only for a brute-force search.
+    fn create(self) -> Result<Box<dyn DigestPrefixSolver>, String> {
+        match self {
+            Self::Concurrent => Ok(Box::new(ConcurrentSolver::new())),
+            Self::SingleThreaded => Ok(Box::new(SingleThreadedSolver::new())),
+            #[cfg(feature = "gpu")]
+            Self::Gpu => Ok(Box::new(GpuSolver::new()?)),
+        }
+    }
+}
 
 /// CLI arguments.
 #[derive(Parser)]
@@ -46,11 +63,10 @@ struct Cli {
     /// The solver to use for brute-forcing.
     #[arg(
         long,
-        default_value = "concurrent",
-        value_parser = clap::builder::PossibleValuesParser::new(SOLVERS.iter().copied()),
+        value_enum, default_value_t = Solver::Concurrent,
         help = "The solver to use for brute-forcing"
     )]
-    solver: String,
+    solver: Solver,
 
     /// Apply an explicit salt value instead of brute-forcing.
     #[arg(
@@ -104,12 +120,12 @@ fn main() {
             eprintln!("invalid salt {:?}: {}", salt_text, e);
             std::process::exit(1);
         });
-        apply_explicit_salt(&tpl, salt, &prefix).unwrap_or_else(|e| {
+        apply_explicit_salt(tpl, salt, &prefix).unwrap_or_else(|e| {
             eprintln!("error: {}", e);
             std::process::exit(1);
         })
     } else {
-        let solver: Box<dyn DigestPrefixSolver> = get_solver(&cli.solver).unwrap_or_else(|e| {
+        let solver = cli.solver.create().unwrap_or_else(|e| {
             eprintln!("error: {}", e);
             std::process::exit(1);
         });
@@ -139,7 +155,7 @@ fn main() {
         duration.as_secs_f64()
     );
 
-    write_commit_object(&solution.payload, &solution.hash).unwrap_or_else(|e| {
+    write_commit_object(solution.payload(), &solution.hash).unwrap_or_else(|e| {
         eprintln!("error: {}", e);
         std::process::exit(1);
     });
@@ -163,11 +179,10 @@ fn main() {
 
 /// Applies a user-provided salt and verifies it matches the requested prefix.
 fn apply_explicit_salt(
-    template: &git_facade::solver::template::ObjectTemplate,
+    mut tpl: git_facade::solver::template::ObjectTemplate,
     salt: u64,
     prefix: &HexPrefix,
 ) -> Result<CommitObject, String> {
-    let mut tpl = template.clone();
     tpl.set_salt(salt);
     let digest = tpl.sum();
 
@@ -180,26 +195,7 @@ fn apply_explicit_salt(
         ));
     }
 
-    Ok(CommitObject {
-        salt,
-        raw: tpl.bytes.clone(),
-        payload: tpl.payload().to_vec(),
-        hash: hex_encode_digest(&digest),
-    })
-}
-
-/// Looks up a solver by name.
-fn get_solver(name: &str) -> Result<Box<dyn DigestPrefixSolver>, String> {
-    match name {
-        "concurrent" => Ok(Box::new(ConcurrentSolver::new())),
-        #[cfg(feature = "gpu")]
-        "gpu" => Ok(Box::new(GpuSolver::new()?)),
-        "singlethreaded" => Ok(Box::new(SingleThreadedSolver::new())),
-        _ => Err(format!(
-            "unknown solver {name:?}, available: {}",
-            SOLVERS.join(", ")
-        )),
-    }
+    Ok(CommitObject::from_template(tpl, salt, &digest))
 }
 
 /// Writes a commit object to the git store and verifies the hash.
@@ -274,6 +270,24 @@ fn hex_rune_to_byte(r: u8) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solver_names_and_default() {
+        assert_eq!(
+            Cli::try_parse_from(["git-facade"]).unwrap().solver,
+            Solver::Concurrent
+        );
+        for (name, expected) in [
+            ("singlethreaded", Solver::SingleThreaded),
+            ("concurrent", Solver::Concurrent),
+            #[cfg(feature = "gpu")]
+            ("gpu", Solver::Gpu),
+        ] {
+            let cli = Cli::try_parse_from(["git-facade", "--solver", name]).unwrap();
+            assert_eq!(cli.solver, expected);
+        }
+        assert!(Cli::try_parse_from(["git-facade", "--solver", "unknown"]).is_err());
+    }
 
     #[test]
     fn gpu_choice_matches_build_features() {

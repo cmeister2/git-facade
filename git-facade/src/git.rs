@@ -29,9 +29,7 @@ pub fn get_head_digest() -> Result<HexObjectDigest, String> {
 ///
 /// Returns an error if `git cat-file -p` fails.
 pub fn get_commit_contents(digest: &HexObjectDigest) -> Result<Vec<u8>, String> {
-    let digest_str = digest.as_str();
-    let out = run_command_raw("git", &["cat-file", "-p", digest_str])?;
-    Ok(out)
+    run_command_raw("git", &["cat-file", "-p", digest.as_str()])
 }
 
 /// Writes an object to the git store and returns its digest.
@@ -82,17 +80,7 @@ pub fn update_head(new: &HexObjectDigest, expected: &HexObjectDigest) -> Result<
 
 /// Runs a command and returns stdout as a string.
 fn run_command(prog: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(prog)
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed to execute {} {:?}: {}", prog, args, e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("{} {:?} failed: {}", prog, args, stderr));
-    }
-
-    String::from_utf8(output.stdout)
+    String::from_utf8(run_command_raw(prog, args)?)
         .map_err(|e| format!("invalid utf-8 output from {} {:?}: {}", prog, args, e))
 }
 

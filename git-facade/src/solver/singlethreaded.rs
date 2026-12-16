@@ -1,6 +1,5 @@
 //! Single-threaded brute-force solver.
 
-use crate::digest::hex_encode_digest;
 use crate::solver::template::ObjectTemplate;
 use crate::solver::{CommitObject, DigestPrefixSolver, HexPrefix, SolverError, has_prefix};
 
@@ -52,13 +51,7 @@ impl DigestPrefixSolver for SingleThreadedSolver {
             let digest = hasher.sum(&tpl);
 
             if has_prefix(&digest, prefix) {
-                let hex_digest = hex_encode_digest(&digest);
-                return Ok(CommitObject {
-                    salt,
-                    raw: tpl.bytes.clone(),
-                    payload: tpl.payload().to_vec(),
-                    hash: hex_digest,
-                });
+                return Ok(CommitObject::from_template(tpl, salt, &digest));
             }
         }
 

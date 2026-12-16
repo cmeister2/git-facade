@@ -1,0 +1,2 @@
+# Git verifies the exact bytes of signed fixtures on every platform.
+git-facade/tests/fixtures/*.commit -text
