@@ -626,7 +626,7 @@ impl GpuPrefixSearch<'_> {
     /// Returns a [`GpuError`] if the GPU dispatch or readback fails.
     pub fn find_prefix(&self, salt_base: u64) -> Result<Option<FindResult>, GpuError> {
         let index = self.submit(salt_base, None);
-        self.read_result(Some(index))
+        self.read_result(index)
     }
 
     /// Submit a batch without waiting for its result. Each pending batch needs its own buffers.
@@ -634,7 +634,7 @@ impl GpuPrefixSearch<'_> {
         &self,
         salt_base: u64,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         // A final partial batch must stop at u64::MAX.
         let batch_size = (u64::MAX - salt_base)
             .saturating_add(1)
