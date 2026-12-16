@@ -9,6 +9,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 
 use git_facade::commit::parse_git_commit_object;
 use git_facade::solver::concurrent::ConcurrentSolver;
+#[cfg(feature = "gpu")]
 use git_facade::solver::gpu::GpuSolver;
 use git_facade::solver::template::prepare_template;
 use git_facade::solver::{DigestPrefixSolver, HexPrefix};
@@ -37,6 +38,7 @@ fn bench_concurrent_long(c: &mut Criterion) {
     });
 }
 
+#[cfg(feature = "gpu")]
 /// Benchmarks the GPU solver finding a 3-byte prefix.
 fn bench_gpu_long(c: &mut Criterion) {
     let gpu_solver = match GpuSolver::new() {
@@ -59,6 +61,13 @@ fn bench_gpu_long(c: &mut Criterion) {
     });
 }
 
+/// Run the available parallel solvers.
+fn bench_parallel(c: &mut Criterion) {
+    bench_concurrent_long(c);
+    #[cfg(feature = "gpu")]
+    bench_gpu_long(c);
+}
+
 #[allow(missing_docs, clippy::missing_docs_in_private_items)]
 mod group {
     use super::*;
@@ -68,7 +77,7 @@ mod group {
             .sample_size(10)
             .warm_up_time(Duration::from_secs(1))
             .measurement_time(Duration::from_secs(60));
-        targets = bench_concurrent_long, bench_gpu_long,
+        targets = bench_parallel,
     }
 }
 

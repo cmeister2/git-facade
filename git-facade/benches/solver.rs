@@ -5,6 +5,7 @@ use sha1::{Digest, Sha1};
 
 use git_facade::commit::parse_git_commit_object;
 use git_facade::solver::concurrent::ConcurrentSolver;
+#[cfg(feature = "gpu")]
 use git_facade::solver::gpu::GpuSolver;
 use git_facade::solver::singlethreaded::SingleThreadedSolver;
 use git_facade::solver::template::prepare_template;
@@ -65,6 +66,7 @@ fn bench_solver_concurrent(c: &mut Criterion) {
     });
 }
 
+#[cfg(feature = "gpu")]
 /// Benchmarks the GPU solver finding a 2-byte prefix.
 fn bench_solver_gpu(c: &mut Criterion) {
     let gpu_solver = match GpuSolver::new() {
@@ -87,6 +89,13 @@ fn bench_solver_gpu(c: &mut Criterion) {
     });
 }
 
+/// Run the available parallel solvers.
+fn bench_parallel(c: &mut Criterion) {
+    bench_solver_concurrent(c);
+    #[cfg(feature = "gpu")]
+    bench_solver_gpu(c);
+}
+
 #[allow(missing_docs, clippy::missing_docs_in_private_items)]
 mod group {
     use super::*;
@@ -95,8 +104,7 @@ mod group {
         bench_sha1_full,
         bench_sha1_incremental,
         bench_solver_singlethreaded,
-        bench_solver_concurrent,
-        bench_solver_gpu,
+        bench_parallel,
     );
 }
 
