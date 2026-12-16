@@ -139,9 +139,9 @@ fn main() {
     if cli.update_ref {
         let reference = "HEAD";
         eprintln!("Updating {:?} to {:?}", reference, solution.hash.as_str());
-        git::update_reference(reference, solution.hash.as_str()).unwrap_or_else(|e| {
+        git::update_head(&solution.hash, &hash_digest).unwrap_or_else(|e| {
             eprintln!(
-                "error: failed to update branch/ref {:?} to object {:?}: {}",
+                "error: failed to update {:?} from {hash_digest} to {:?} (the tip may have moved): {}",
                 reference,
                 solution.hash.as_str(),
                 e
