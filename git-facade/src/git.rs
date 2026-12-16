@@ -67,6 +67,19 @@ pub fn update_reference(reference: &str, hash: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Updates HEAD only if it still points to the commit used for the search.
+///
+/// # Errors
+///
+/// Returns Git's diagnostic if HEAD moved or the update failed.
+pub fn update_head(new: &HexObjectDigest, expected: &HexObjectDigest) -> Result<(), String> {
+    run_command(
+        "git",
+        &["update-ref", "HEAD", new.as_str(), expected.as_str()],
+    )?;
+    Ok(())
+}
+
 /// Runs a command and returns stdout as a string.
 fn run_command(prog: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(prog)
