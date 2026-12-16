@@ -34,6 +34,7 @@ impl DigestPrefixSolver for ConcurrentSolver {
         template: &ObjectTemplate,
         prefix: &HexPrefix,
     ) -> Result<CommitObject, SolverError> {
+        prefix.validate()?;
         let found = Arc::new(AtomicBool::new(false));
 
         let num_chunks = (u64::MAX / CHUNK_SIZE) + 1;

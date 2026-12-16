@@ -22,7 +22,25 @@ pub struct HexPrefix {
     pub half_byte: bool,
 }
 
+impl std::fmt::Display for HexPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut text = hex::encode(&self.bytes);
+        if self.half_byte {
+            text.pop();
+        }
+        f.write_str(&text)
+    }
+}
+
 impl HexPrefix {
+    /// Rejects prefixes outside the SHA-1 digest before searching.
+    fn validate(&self) -> Result<(), SolverError> {
+        if !(1..=20).contains(&self.bytes.len()) {
+            return Err(SolverError::Other("expected 1 to 40 hex digits".into()));
+        }
+        Ok(())
+    }
+
     /// Creates a full-byte prefix (no half-byte nibble).
     pub fn full(bytes: &[u8]) -> Self {
         Self {
@@ -90,25 +108,12 @@ impl std::error::Error for SolverError {}
 
 /// Checks whether a digest starts with the given hex prefix.
 pub fn has_prefix(digest: &ObjectDigest, prefix: &HexPrefix) -> bool {
-    let full_bytes = if prefix.half_byte {
-        prefix.bytes.len() - 1
-    } else {
-        prefix.bytes.len()
-    };
-
-    let mut sum: u8 = 0;
-    for (i, &p) in prefix.bytes[..full_bytes].iter().enumerate() {
-        sum |= digest.0[i] ^ p;
-    }
-    if sum != 0 {
+    if prefix.bytes.is_empty() || prefix.bytes.len() > digest.0.len() {
         return false;
     }
-
-    if prefix.half_byte {
-        return (digest.0[full_bytes] & 0xF0) == (prefix.bytes[full_bytes] & 0xF0);
-    }
-
-    true
+    let full = prefix.bytes.len() - usize::from(prefix.half_byte);
+    digest.0[..full] == prefix.bytes[..full]
+        && (!prefix.half_byte || digest.0[full] >> 4 == prefix.bytes[full] >> 4)
 }
 
 #[cfg(test)]
@@ -134,9 +139,14 @@ mod tests {
     }
 
     #[test]
-    fn test_has_prefix_empty() {
+    fn test_invalid_prefixes() {
         let digest = ObjectDigest([0xab; 20]);
-        assert!(has_prefix(&digest, &HexPrefix::full(&[])));
+        for bytes in [&[][..], &[0xab; 21]] {
+            for prefix in [HexPrefix::full(bytes), HexPrefix::half(bytes)] {
+                assert!(!has_prefix(&digest, &prefix));
+                assert!(prefix.validate().is_err());
+            }
+        }
     }
 
     #[test]

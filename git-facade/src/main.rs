@@ -161,12 +161,12 @@ fn apply_explicit_salt(
     tpl.set_salt(salt);
     let digest = tpl.sum();
 
-    if !prefix.bytes.is_empty() && !has_prefix(&digest, prefix) {
+    if !has_prefix(&digest, prefix) {
         return Err(format!(
             "provided salt {:016x} produced digest {} which does not match requested prefix {}",
             salt,
             hex_encode_digest(&digest),
-            hex::encode(&prefix.bytes)
+            prefix
         ));
     }
 
@@ -208,6 +208,9 @@ fn write_commit_object(payload: &[u8], expected_hash: &HexObjectDigest) -> Resul
 /// Even-length: "c0ffee" → bytes `[0xc0, 0xff, 0xee]`, `half_byte = false`
 /// Odd-length:  "facade0" → bytes `[0xfa, 0xca, 0xde, 0x00]`, `half_byte = true`
 fn parse_hex_prefix(s: &str) -> Result<HexPrefix, String> {
+    if !(1..=40).contains(&s.len()) {
+        return Err("expected 1 to 40 hex digits".into());
+    }
     let raw = s.as_bytes();
     let half_byte = raw.len() % 2 == 1;
 
@@ -299,10 +302,14 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_hex_prefix_empty() {
-        let p = parse_hex_prefix("").unwrap();
-        assert_eq!(p.bytes, Vec::<u8>::new());
-        assert!(!p.half_byte);
+    fn test_prefix_lengths() {
+        for len in [0, 41, 42] {
+            assert!(parse_hex_prefix(&"a".repeat(len)).is_err());
+        }
+        for len in [1, 39, 40] {
+            let text = "a".repeat(len);
+            assert_eq!(parse_hex_prefix(&text).unwrap().to_string(), text);
+        }
     }
 
     #[test]

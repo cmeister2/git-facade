@@ -45,6 +45,7 @@ impl DigestPrefixSolver for SingleThreadedSolver {
         template: &ObjectTemplate,
         prefix: &HexPrefix,
     ) -> Result<CommitObject, SolverError> {
+        prefix.validate()?;
         let mut tpl = template.clone();
         let hasher = tpl.incremental_hasher();
         for salt in self.salt_start..self.salt_end {
