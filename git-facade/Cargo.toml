@@ -23,7 +23,7 @@ clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 rayon = "1"
 sha1 = "0.11"
-wgpu-sha1 = { version = "0.3.0", path = "../wgpu-sha1" }
+wgpu-sha1 = { version = "0.3.1", path = "../wgpu-sha1" }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
