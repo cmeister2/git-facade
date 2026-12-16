@@ -267,3 +267,29 @@ fn final_batch_stops_at_max_without_wrapping() {
         assert_eq!(found, (target == u64::MAX).then_some(target));
     }
 }
+
+#[test]
+fn one_shot_and_reusable_search_agree_on_odd_prefixes() {
+    let Some(gpu) = gpu() else { return };
+    let (bytes, offset) = make_test_template();
+    let template = GpuTemplate::from_bytes(&bytes, offset);
+    let base = 0x1234_5678_90ab_cdef;
+    let target = base + 23;
+    let digest = |salt| cpu_sha1(&make_template_with_salt(&bytes, offset, salt));
+    let mut prefix = digest(target);
+    // A 39-digit prefix ignores the low nibble.
+    prefix[19] ^= 0x0f;
+    let search = gpu.create_prefix_search(&template, &prefix, true, 65);
+    for (start, expected) in [
+        (base, Some(target)),
+        (base + 65, None),
+        (base, Some(target)),
+    ] {
+        let once = gpu
+            .find_prefix(&template, &prefix, true, start, 65)
+            .unwrap();
+        let reused = search.find_prefix(start).unwrap();
+        assert_eq!(once.map(|hit| hit.salt), expected);
+        assert_eq!(reused.map(|hit| hit.salt), expected);
+    }
+}
