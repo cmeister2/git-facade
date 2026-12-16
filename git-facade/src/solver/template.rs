@@ -108,7 +108,7 @@ fn hex_encode_uint64(dst: &mut [u8], src: u64) {
 /// Builds an [`ObjectTemplate`] from a parsed commit, ready for brute-forcing.
 ///
 /// If the commit has a `gpgsig` header, reuses that signature block and places
-/// the brute-force salt inside the PGP armor `Comment:` field. Otherwise uses
+/// the brute-force salt in a trailing continuation line. Otherwise uses
 /// the unsigned `facadesalt` header approach.
 ///
 /// # Errors
@@ -157,34 +157,23 @@ fn prepare_unsigned_template(commit_object: &Object) -> Result<ObjectTemplate, S
     })
 }
 
-/// Signed path: reuses the existing signature block and places the salt in the PGP armor
-/// `Comment:` field inside the `gpgsig` header.
+/// Keeps all signed headers in place and changes only the signature continuation.
 fn prepare_signed_template(commit_object: &Object) -> Result<ObjectTemplate, String> {
-    let existing_gpgsig = commit_object
-        .headers
-        .iter()
-        .find(|header| header.value.starts_with("gpgsig "))
-        .ok_or_else(|| "signed commit missing gpgsig header".to_string())?;
-    let gpgsig_header = signing::reuse_gpgsig_with_salt(&existing_gpgsig.value)?;
-
-    let gpgsig_salt_offset = signing::salt_offset_in_gpgsig(&gpgsig_header)
-        .ok_or_else(|| "failed to locate salt in gpgsig header".to_string())?;
-
     let mut payload_buf = Vec::new();
-
-    let salt_header_prefix = format!("{} ", SALT_HEADER_NAME);
+    let mut offset = None;
     for header in &commit_object.headers {
-        if header.value.starts_with("gpgsig ") || header.value.starts_with(&salt_header_prefix) {
-            continue;
+        if offset.is_none() && header.value.starts_with("gpgsig ") {
+            let signature = signing::reuse_gpgsig_with_salt(&header.value)?;
+            let salt = signing::salt_offset_in_gpgsig(&signature)
+                .ok_or_else(|| "failed to locate salt in gpgsig header".to_string())?;
+            offset = Some(payload_buf.len() + salt);
+            payload_buf.extend_from_slice(signature.as_bytes());
+        } else {
+            payload_buf.extend_from_slice(header.value.as_bytes());
         }
-        payload_buf.extend_from_slice(header.value.as_bytes());
         payload_buf.push(b'\n');
     }
-
-    let salt_offset_in_payload = payload_buf.len() + gpgsig_salt_offset;
-    payload_buf.extend_from_slice(gpgsig_header.as_bytes());
-    payload_buf.push(b'\n');
-
+    let salt_offset_in_payload = offset.ok_or("signed commit missing gpgsig header")?;
     payload_buf.push(b'\n');
     payload_buf.extend_from_slice(&commit_object.message);
 

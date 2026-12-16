@@ -5,12 +5,8 @@ use std::process::{Command, Stdio};
 
 use crate::commit::Object;
 
-/// The header name used for the unsigned brute-force salt.
-const SALT_HEADER_NAME: &str = "facadesalt";
 /// Git header prefix for GPG signatures.
 const GPGSIG_HEADER_PREFIX: &str = "gpgsig ";
-/// PGP armor Comment header prefix (for stripping legacy salt placement).
-const COMMENT_PREFIX: &str = "Comment: ";
 /// Prefix for the trailing salt continuation line inside the gpgsig header.
 const FACADE_SALT_PREFIX: &str = "facade:";
 /// Zeroed 16-char hex salt placeholder.
@@ -24,14 +20,11 @@ pub fn is_signed(commit: &Object) -> bool {
         .any(|h| h.value.starts_with(GPGSIG_HEADER_PREFIX))
 }
 
-/// Builds the commit payload that GPG signs — all headers except `gpgsig` and
-/// `facadesalt`, followed by a blank line and the message.
+/// Returns the signed payload. Git excludes only the signature header.
 pub fn signable_content(commit: &Object) -> Vec<u8> {
     let mut buf = Vec::new();
     for header in &commit.headers {
-        if header.value.starts_with(GPGSIG_HEADER_PREFIX)
-            || header.value.starts_with(&format!("{} ", SALT_HEADER_NAME))
-        {
+        if header.value.starts_with(GPGSIG_HEADER_PREFIX) {
             continue;
         }
         buf.extend_from_slice(header.value.as_bytes());
@@ -110,38 +103,22 @@ pub fn build_gpgsig_with_salt(signature: &str) -> Result<String, String> {
     Ok(result)
 }
 
-/// Reuses an existing `gpgsig` header value, stripping any previous salt
-/// placement (legacy `Comment:` or trailing `facade:` line) and appending
-/// a fresh trailing salt continuation line at the end.
+/// Replaces the trailing salt continuation while preserving signature metadata.
 ///
 /// # Errors
 ///
 /// Returns an error if the header is empty.
 pub fn reuse_gpgsig_with_salt(gpgsig_header: &str) -> Result<String, String> {
-    let lines: Vec<&str> = gpgsig_header.lines().collect();
-    if lines.is_empty() {
+    if gpgsig_header.is_empty() {
         return Err("empty gpgsig header".to_string());
     }
-
-    let mut filtered: Vec<&str> = Vec::with_capacity(lines.len());
-    for line in &lines {
-        let logical = if filtered.is_empty() {
-            line.strip_prefix(GPGSIG_HEADER_PREFIX).unwrap_or(line)
-        } else {
-            line.strip_prefix(' ').unwrap_or(line)
-        };
-
-        if logical.starts_with(COMMENT_PREFIX) || logical.starts_with(FACADE_SALT_PREFIX) {
-            continue;
-        }
-        filtered.push(line);
-    }
-
-    let mut result = filtered.join("\n");
-    result.push('\n');
-    result.push_str(&format!(" {}{}", FACADE_SALT_PREFIX, SALT_PLACEHOLDER));
-
-    Ok(result)
+    let signature = gpgsig_header
+        .rsplit_once("\n facade:")
+        .filter(|(_, salt)| salt.len() == 16 && salt.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map_or(gpgsig_header, |(signature, _)| signature);
+    Ok(format!(
+        "{signature}\n {FACADE_SALT_PREFIX}{SALT_PLACEHOLDER}"
+    ))
 }
 
 /// Returns the byte offset of the salt placeholder within the gpgsig header
@@ -149,7 +126,7 @@ pub fn reuse_gpgsig_with_salt(gpgsig_header: &str) -> Result<String, String> {
 pub fn salt_offset_in_gpgsig(gpgsig_header: &str) -> Option<usize> {
     let salt_tag = format!(" {}{}", FACADE_SALT_PREFIX, SALT_PLACEHOLDER);
     gpgsig_header
-        .find(&salt_tag)
+        .rfind(&salt_tag)
         .map(|pos| pos + 1 + FACADE_SALT_PREFIX.len())
 }
 
@@ -235,20 +212,16 @@ mod tests {
 
         let updated = reuse_gpgsig_with_salt(original).unwrap();
         assert!(updated.ends_with(&format!(" {}{}", FACADE_SALT_PREFIX, SALT_PLACEHOLDER)));
-        assert!(!updated.contains(COMMENT_PREFIX));
     }
 
     #[test]
-    fn test_reuse_gpgsig_with_salt_strips_legacy_comment() {
-        let original = format!(
-            "gpgsig -----BEGIN PGP SIGNATURE-----\n {}old-comment\n iQIzBAAB\n =XXXX\n -----END PGP SIGNATURE-----",
-            COMMENT_PREFIX
+    fn test_preserve_signature_comment() {
+        let original = "gpgsig -----BEGIN PGP SIGNATURE-----\n Comment: keep this\n -----END PGP SIGNATURE-----";
+        assert!(
+            reuse_gpgsig_with_salt(original)
+                .unwrap()
+                .starts_with(original)
         );
-
-        let updated = reuse_gpgsig_with_salt(&original).unwrap();
-        assert!(updated.ends_with(&format!(" {}{}", FACADE_SALT_PREFIX, SALT_PLACEHOLDER)));
-        assert!(!updated.contains("old-comment"));
-        assert!(!updated.contains(COMMENT_PREFIX));
     }
 
     #[test]
@@ -264,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn test_signable_content_strips_gpgsig_and_facadesalt() {
+    fn test_signable_content_strips_only_gpgsig() {
         let obj = Object {
             object_type: "commit".to_string(),
             headers: vec![
@@ -293,7 +266,7 @@ mod tests {
         assert!(content_str.contains("author Test"));
         assert!(content_str.contains("committer Test"));
         assert!(!content_str.contains("gpgsig"));
-        assert!(!content_str.contains("facadesalt"));
+        assert!(content_str.contains("facadesalt deadbeef12345678"));
         assert!(content_str.contains("\n\ntest message\n"));
     }
 }
