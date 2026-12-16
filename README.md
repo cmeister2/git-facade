@@ -8,6 +8,12 @@ A Rust port of [gitc0ffee](https://github.com/trichner/gitc0ffee) - a tool to fi
 cargo install --path .
 ```
 
+The default build includes the GPU solver. To install only the CPU solvers (`concurrent` and `singlethreaded`) without compiling wgpu, run this command from the repository root.
+
+```bash
+cargo install --path ./git-facade --bin git-facade --no-default-features
+```
+
 ## Usage
 
 ```bash
@@ -29,7 +35,7 @@ git-facade --update-ref --prefix c0ffee
 | Flag           | Default      | Description                                                                |
 |----------------|--------------|----------------------------------------------------------------------------|
 | `--prefix`     | `c0ffee`     | Hex prefix to brute-force or verify (lowercase `[0-9a-f]`)                 |
-| `--solver`     | `concurrent` | Solver to use when brute-forcing: `concurrent`, `singlethreaded`, or `gpu` |
+| `--solver`     | `concurrent` | Solver to use when brute-forcing: `concurrent`, `singlethreaded`, or `gpu` (default build only) |
 | `--salt`       | unset        | Apply an explicit salt value (1-16 hex digits) instead of brute-forcing    |
 | `--salt-only`  | `false`      | Brute-force a matching salt and print only the salt                        |
 | `--update-ref` | `false`      | Update HEAD to point to the new commit object                              |

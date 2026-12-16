@@ -9,10 +9,19 @@ use git_facade::digest::HexObjectDigest;
 use git_facade::digest::hex_encode_digest;
 use git_facade::git;
 use git_facade::solver::concurrent::ConcurrentSolver;
+#[cfg(feature = "gpu")]
 use git_facade::solver::gpu::GpuSolver;
 use git_facade::solver::singlethreaded::SingleThreadedSolver;
 use git_facade::solver::template::prepare_template;
 use git_facade::solver::{CommitObject, DigestPrefixSolver, HexPrefix, has_prefix};
+
+/// Solvers compiled into this binary.
+const SOLVERS: &[&str] = &[
+    "concurrent",
+    "singlethreaded",
+    #[cfg(feature = "gpu")]
+    "gpu",
+];
 
 /// CLI arguments.
 #[derive(Parser)]
@@ -38,6 +47,7 @@ struct Cli {
     #[arg(
         long,
         default_value = "concurrent",
+        value_parser = clap::builder::PossibleValuesParser::new(SOLVERS.iter().copied()),
         help = "The solver to use for brute-forcing"
     )]
     solver: String,
@@ -182,11 +192,12 @@ fn apply_explicit_salt(
 fn get_solver(name: &str) -> Result<Box<dyn DigestPrefixSolver>, String> {
     match name {
         "concurrent" => Ok(Box::new(ConcurrentSolver::new())),
+        #[cfg(feature = "gpu")]
         "gpu" => Ok(Box::new(GpuSolver::new()?)),
         "singlethreaded" => Ok(Box::new(SingleThreadedSolver::new())),
         _ => Err(format!(
-            "unknown solver {:?}, available: concurrent, gpu, singlethreaded",
-            name
+            "unknown solver {name:?}, available: {}",
+            SOLVERS.join(", ")
         )),
     }
 }
@@ -263,6 +274,17 @@ fn hex_rune_to_byte(r: u8) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_choice_matches_build_features() {
+        let cli = Cli::try_parse_from(["git-facade", "--solver", "gpu"]);
+        assert_eq!(cli.is_ok(), cfg!(feature = "gpu"));
+        let help = Cli::try_parse_from(["git-facade", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(help.contains("gpu"), cfg!(feature = "gpu"));
+    }
 
     #[test]
     fn test_parse_hex_prefix_even() {
