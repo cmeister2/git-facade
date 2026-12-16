@@ -45,10 +45,14 @@ impl std::error::Error for GpuError {}
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct Params {
-    /// Byte offset where the 16-char hex salt starts in the template.
-    salt_offset_bytes: u32,
-    /// Byte length of the suffix stored in `template_data`.
-    template_len_bytes: u32,
+    /// Index of the first salt word in the suffix.
+    salt_word: u32,
+    /// Bits to shift each salt word right for an unaligned salt.
+    shift: u32,
+    /// Mask for bits that spill into the next word.
+    spill_mask: u32,
+    /// Number of padded SHA-1 blocks in the suffix.
+    blocks: u32,
     /// Number of full prefix bytes to match.
     prefix_len: u32,
     /// Number of invocations in this dispatch.
@@ -57,12 +61,25 @@ struct Params {
     salt_base_lo: u32,
     /// High 32 bits of the starting salt value.
     salt_base_hi: u32,
-    /// Total byte length of the original message before suffix extraction.
-    total_len_bytes: u32,
     /// Number of workgroups dispatched in the x dimension.
     dispatch_groups_x: u32,
     /// 1 if the prefix ends on a nibble boundary (odd hex chars), 0 otherwise.
     half_byte: u32,
+    /// ASCII high digits, or zeros for explicit salts and carry batches.
+    high: [u32; 2],
+}
+
+/// Encode eight common digits when the entire batch has one high word.
+fn common_high(base: u64, size: u32) -> [u32; 2] {
+    if (base as u32).checked_add(size.saturating_sub(1)).is_none() {
+        return [0; 2];
+    }
+    let hex = format!("{:08x}", base >> 32);
+    let bytes = hex.as_bytes();
+    [
+        u32::from_be_bytes(bytes[..4].try_into().unwrap()),
+        u32::from_be_bytes(bytes[4..].try_into().unwrap()),
+    ]
 }
 
 /// Result struct read back from the GPU.
@@ -81,12 +98,12 @@ struct FindResultData {
 pub struct GpuTemplate {
     /// Suffix bytes packed as big-endian u32 words.
     words: Vec<u32>,
-    /// Byte offset where the salt region starts within the suffix.
-    salt_offset_bytes: u32,
-    /// Byte count of the suffix stored in `words`.
-    suffix_bytes: u32,
-    /// Total byte count of the original template.
-    total_bytes: u32,
+    /// Index of the first salt word in the suffix.
+    salt_word: u32,
+    /// Bits to shift each salt word right for an unaligned salt.
+    shift: u32,
+    /// Mask for bits that spill into the next word.
+    spill_mask: u32,
     /// SHA1 state after compressing all full blocks before the suffix.
     prefix_state: [u32; 5],
 }
@@ -95,16 +112,29 @@ impl GpuTemplate {
     /// Creates a GPU template from raw bytes and the byte offset of the salt.
     ///
     /// The salt is a 16-character hex region starting at `salt_offset`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the 16-byte salt is outside the message.
     pub fn from_bytes(data: &[u8], salt_offset: usize) -> Self {
         let suffix_start = (salt_offset / 64) * 64;
         let prefix_state = sha1_prefix_state(&data[..suffix_start]);
-        let suffix = &data[suffix_start..];
-        let words = bytes_to_be_words(suffix);
+        // The prefix ends on a block boundary. Pad only the suffix, but
+        // encode the bit length of the original message in the last block.
+        let mut suffix = data[suffix_start..].to_vec();
+        // Mask out the salt once so the shader can OR in each candidate.
+        let offset = salt_offset - suffix_start;
+        suffix[offset..offset + 16].fill(0);
+        let shift = (offset % 4) as u32 * 8;
+        suffix.push(0x80);
+        suffix.resize((suffix.len() + 8).next_multiple_of(64) - 8, 0);
+        suffix.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+        let words = bytes_to_be_words(&suffix);
         Self {
             words,
-            salt_offset_bytes: (salt_offset - suffix_start) as u32,
-            suffix_bytes: suffix.len() as u32,
-            total_bytes: data.len() as u32,
+            salt_word: (offset / 4) as u32,
+            shift,
+            spill_mask: !(u32::MAX >> shift),
             prefix_state,
         }
     }
@@ -301,13 +331,15 @@ impl GpuSha1 {
 
         let full_prefix_len = prefix.len() as u32 - u32::from(half_byte);
         let params = Params {
-            salt_offset_bytes: template.salt_offset_bytes,
-            template_len_bytes: template.suffix_bytes,
+            salt_word: template.salt_word,
+            shift: template.shift,
+            spill_mask: template.spill_mask,
+            blocks: (template.words.len() / 16) as u32,
             prefix_len: full_prefix_len,
             batch_size,
             salt_base_lo: 0,
             salt_base_hi: 0,
-            total_len_bytes: template.total_bytes,
+            high: [0; 2],
             dispatch_groups_x,
             half_byte: u32::from(half_byte),
         };
@@ -429,13 +461,15 @@ impl GpuSha1 {
 
         let full_prefix_len = prefix.len() as u32 - u32::from(half_byte);
         let params = Params {
-            salt_offset_bytes: template.salt_offset_bytes,
-            template_len_bytes: template.suffix_bytes,
+            salt_word: template.salt_word,
+            shift: template.shift,
+            spill_mask: template.spill_mask,
+            blocks: (template.words.len() / 16) as u32,
             prefix_len: full_prefix_len,
             batch_size,
             salt_base_lo: salt_base as u32,
             salt_base_hi: (salt_base >> 32) as u32,
-            total_len_bytes: template.total_bytes,
+            high: common_high(salt_base, batch_size),
             dispatch_groups_x: dispatch_groups_x(batch_size),
             half_byte: u32::from(half_byte),
         };
@@ -583,13 +617,15 @@ impl GpuSha1 {
         salts_and_state.extend_from_slice(&template.prefix_state);
 
         let params = Params {
-            salt_offset_bytes: template.salt_offset_bytes,
-            template_len_bytes: template.suffix_bytes,
+            salt_word: template.salt_word,
+            shift: template.shift,
+            spill_mask: template.spill_mask,
+            blocks: (template.words.len() / 16) as u32,
             prefix_len: 0,
             batch_size: num_salts as u32,
             salt_base_lo: 0,
             salt_base_hi: 0,
-            total_len_bytes: template.total_bytes,
+            high: [0; 2],
             dispatch_groups_x: num_salts as u32,
             half_byte: 0,
         };
@@ -719,6 +755,7 @@ impl GpuPrefixSearch<'_> {
         let params = Params {
             salt_base_lo: salt_base as u32,
             salt_base_hi: (salt_base >> 32) as u32,
+            high: common_high(salt_base, self.params.batch_size),
             ..self.params
         };
         self.gpu

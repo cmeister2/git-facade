@@ -5,15 +5,18 @@
 //   compute_digest — testing: writes full SHA1 digest to output buffer
 
 struct Params {
-    salt_offset_bytes: u32,
-    template_len_bytes: u32,
+    salt_word: u32,
+    shift: u32,
+    spill_mask: u32,
+    blocks: u32,
     prefix_len: u32,
     batch_size: u32,
     salt_base_lo: u32,
     salt_base_hi: u32,
-    total_len_bytes: u32,
     dispatch_groups_x: u32,
     half_byte: u32,
+    high0: u32,
+    high1: u32,
 }
 
 struct FindResult {
@@ -149,66 +152,15 @@ fn ascii_hex_word(value: u32, high_shift: u32) -> u32 {
 // Convert the u64 salt split across hi/lo words into four big-endian ASCII
 // hex words: hi high, hi low, lo high, lo low.
 fn salt_ascii_words(salt_lo: u32, salt_hi: u32) -> array<u32, 4> {
+    if params.high0 != 0u {
+        return array<u32, 4>(params.high0, params.high1, ascii_hex_word(salt_lo, 28u), ascii_hex_word(salt_lo, 12u));
+    }
     return array<u32, 4>(
         ascii_hex_word(salt_hi, 28u),
         ascii_hex_word(salt_hi, 12u),
         ascii_hex_word(salt_lo, 28u),
         ascii_hex_word(salt_lo, 12u)
     );
-}
-
-// Write one byte into a big-endian u32 block word, preserving neighboring bytes.
-fn write_block_byte(block: ptr<function, array<u32, 16>>, byte_idx: u32, value: u32) {
-    let word_idx = byte_idx / 4u;
-    let byte_pos = byte_idx % 4u;
-    let shift = 24u - byte_pos * 8u;
-    (*block)[word_idx] = ((*block)[word_idx] & ~(0xFFu << shift)) | ((value & 0xFFu) << shift);
-}
-
-// Patch one four-byte ASCII salt word into a local 64-byte SHA1 block.
-fn patch_salt_word_in_block(block: ptr<function, array<u32, 16>>, block_start: u32, word_start: u32, salt_word: u32) {
-    let block_end = block_start + 64u;
-    if word_start >= block_end || word_start + 4u <= block_start {
-        return;
-    }
-
-    if word_start >= block_start && word_start + 4u <= block_end {
-        let local_byte = word_start - block_start;
-        let word_idx = local_byte / 4u;
-        let byte_offset = local_byte % 4u;
-
-        if byte_offset == 0u {
-            // Fast path: salt word is aligned with the destination message word.
-            (*block)[word_idx] = salt_word;
-        } else {
-            // Unaligned path: split the big-endian salt word across two message
-            // words without disturbing the non-salt bytes around it.
-            let first_shift = byte_offset * 8u;
-            let first_mask = 0xFFFFFFFFu >> first_shift;
-            (*block)[word_idx] = ((*block)[word_idx] & ~first_mask) | ((salt_word >> first_shift) & first_mask);
-
-            let second_shift = (4u - byte_offset) * 8u;
-            let second_mask = 0xFFFFFFFFu << second_shift;
-            (*block)[word_idx + 1u] = ((*block)[word_idx + 1u] & ~second_mask) | ((salt_word << second_shift) & second_mask);
-        }
-        return;
-    }
-
-    // Fallback for the rare case where this four-byte salt word crosses a
-    // 64-byte SHA1 block boundary. Only overlapping bytes belong in this block.
-    for (var i = 0u; i < 4u; i++) {
-        let byte_pos = word_start + i;
-        if byte_pos >= block_start && byte_pos < block_end {
-            write_block_byte(block, byte_pos - block_start, (salt_word >> (24u - i * 8u)) & 0xFFu);
-        }
-    }
-}
-
-// Patch all four packed ASCII salt words that overlap the current block.
-fn patch_salt_in_block(block: ptr<function, array<u32, 16>>, block_start: u32, salt_words: ptr<function, array<u32, 4>>) {
-    for (var i = 0u; i < 4u; i++) {
-        patch_salt_word_in_block(block, block_start, params.salt_offset_bytes + i * 4u, (*salt_words)[i]);
-    }
 }
 
 // Load the precomputed SHA1 chaining state after all full prefix blocks.
@@ -222,70 +174,38 @@ fn load_prefix_state(offset: u32) -> array<u32, 5> {
     );
 }
 
-// Hash the suffix template with one candidate salt, starting from the CPU-made
-// prefix state and appending standard SHA1 padding for the full original length.
+// The CPU supplies the prefix state and the padded suffix blocks.
 fn sha1_of_template(salt_lo: u32, salt_hi: u32, prefix_state_offset: u32) -> array<u32, 5> {
-    let suffix_bytes = params.template_len_bytes;
     var state = load_prefix_state(prefix_state_offset);
-    var salt_words = salt_ascii_words(salt_lo, salt_hi);
+    // The salt spans four or five words. For aligned salts the spill mask
+    // clears the fifth word and the carry bits in all the other words.
+    let w = salt_ascii_words(salt_lo, salt_hi);
+    let r = params.shift;
+    let l = (32u - r) & 31u;
+    let mask = params.spill_mask;
+    let salt = array<u32, 5>(
+        w[0] >> r,
+        ((w[0] << l) & mask) | (w[1] >> r),
+        ((w[1] << l) & mask) | (w[2] >> r),
+        ((w[2] << l) & mask) | (w[3] >> r),
+        (w[3] << l) & mask
+    );
 
-    let full_blocks = suffix_bytes / 64u;
-    for (var b = 0u; b < full_blocks; b++) {
+    for (var b = 0u; b < params.blocks; b++) {
         var block: array<u32, 16>;
         let base = b * 16u;
         for (var i = 0u; i < 16u; i++) {
             block[i] = template_data[base + i];
         }
-        // Salt coordinates are suffix-relative, so each block patches only the
-        // salt bytes/words that overlap its [block_start, block_start + 64) span.
-        patch_salt_in_block(&block, b * 64u, &salt_words);
-        sha1_compress(&state, &block);
-    }
-
-    let remaining = suffix_bytes - full_blocks * 64u;
-    let remaining_words_start = full_blocks * 16u;
-
-    var final_block: array<u32, 16>;
-    for (var i = 0u; i < 16u; i++) {
-        final_block[i] = 0u;
-    }
-
-    let remaining_full_words = remaining / 4u;
-    for (var i = 0u; i < remaining_full_words; i++) {
-        final_block[i] = template_data[remaining_words_start + i];
-    }
-
-    let leftover_bytes = remaining % 4u;
-    if leftover_bytes != 0u {
-        var partial = template_data[remaining_words_start + remaining_full_words];
-        // Keep only real suffix bytes in the partial final word; padding is
-        // inserted after salt patching so salt bytes are not overwritten.
-        let mask = 0xFFFFFFFFu << ((4u - leftover_bytes) * 8u);
-        final_block[remaining_full_words] = partial & mask;
-    }
-
-    patch_salt_in_block(&final_block, full_blocks * 64u, &salt_words);
-    // Append the SHA1 0x80 padding byte at the first byte after the suffix.
-    let padding_shift = 24u - leftover_bytes * 8u;
-    final_block[remaining_full_words] = final_block[remaining_full_words] | (0x80u << padding_shift);
-
-    // Full original message length, not suffix length, goes in the SHA1 length field.
-    let bit_count_low = params.total_len_bytes << 3u;
-    let bit_count_high = params.total_len_bytes >> 29u;
-
-    if remaining <= 55u {
-        final_block[14] = bit_count_high;
-        final_block[15] = bit_count_low;
-        sha1_compress(&state, &final_block);
-    } else {
-        sha1_compress(&state, &final_block);
-        var extra_block: array<u32, 16>;
-        for (var i = 0u; i < 16u; i++) {
-            extra_block[i] = 0u;
+        if b < 2u {
+            for (var i = 0u; i < 5u; i++) {
+                let local = params.salt_word + i - base;
+                if local < 16u {
+                    block[local] |= salt[i];
+                }
+            }
         }
-        extra_block[14] = bit_count_high;
-        extra_block[15] = bit_count_low;
-        sha1_compress(&state, &extra_block);
+        sha1_compress(&state, &block);
     }
 
     return state;
