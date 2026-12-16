@@ -65,10 +65,35 @@ pub struct CommitObject {
     pub salt: u64,
     /// The full git object bytes (including `commit <len>\0` prefix).
     pub raw: Vec<u8>,
-    /// The payload portion (without the prefix).
-    pub payload: Vec<u8>,
+    /// Start of the payload in the raw object.
+    payload_offset: usize,
     /// The hex-encoded SHA1 hash.
     pub hash: HexObjectDigest,
+}
+
+impl CommitObject {
+    /// Takes ownership of a template after the solver sets the salt and computes its digest.
+    pub fn from_template(
+        template: template::ObjectTemplate,
+        salt: u64,
+        digest: &ObjectDigest,
+    ) -> Self {
+        Self {
+            salt,
+            raw: template.bytes,
+            payload_offset: template.payload_offset,
+            hash: crate::digest::hex_encode_digest(digest),
+        }
+    }
+
+    /// Borrows the payload without the Git object prefix.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the template offset exceeds the length of the raw object.
+    pub fn payload(&self) -> &[u8] {
+        &self.raw[self.payload_offset..]
+    }
 }
 
 /// Trait for solvers that find a salt producing a desired digest prefix.

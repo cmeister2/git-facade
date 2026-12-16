@@ -1,6 +1,5 @@
 //! GPU-accelerated solver using wgpu compute shaders.
 
-use crate::digest::hex_encode_digest;
 use crate::solver::template::ObjectTemplate;
 use crate::solver::{CommitObject, DigestPrefixSolver, HexPrefix, SolverError, has_prefix};
 
@@ -53,13 +52,7 @@ impl DigestPrefixSolver for GpuSolver {
 
                 let obj_digest = tpl.sum();
                 if has_prefix(&obj_digest, prefix) {
-                    let hex_digest = hex_encode_digest(&obj_digest);
-                    return Ok(CommitObject {
-                        salt: found.salt,
-                        raw: tpl.bytes.clone(),
-                        payload: tpl.payload().to_vec(),
-                        hash: hex_digest,
-                    });
+                    return Ok(CommitObject::from_template(tpl, found.salt, &obj_digest));
                 }
 
                 eprintln!(

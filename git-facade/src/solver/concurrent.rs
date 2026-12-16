@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
-use crate::digest::hex_encode_digest;
 use crate::solver::template::{IncrementalHasher, ObjectTemplate};
 use crate::solver::{CommitObject, DigestPrefixSolver, HexPrefix, SolverError, has_prefix};
 
@@ -78,13 +77,7 @@ impl ConcurrentSolver {
 
             if has_prefix(&digest, prefix) {
                 found.store(true, Ordering::Relaxed);
-                let hex_digest = hex_encode_digest(&digest);
-                return Some(CommitObject {
-                    salt,
-                    raw: tpl.bytes.clone(),
-                    payload: tpl.payload().to_vec(),
-                    hash: hex_digest,
-                });
+                return Some(CommitObject::from_template(tpl.clone(), salt, &digest));
             }
         }
 
@@ -115,8 +108,8 @@ mod tests {
         let hit = ConcurrentSolver::search_chunk(&mut tpl, &hasher, &prefix, 0, &found).unwrap();
         assert!(found.load(Ordering::Relaxed));
         assert!(ConcurrentSolver::search_chunk(&mut tpl, &hasher, &prefix, 1, &found).is_none());
-        assert_eq!(tpl.payload(), hit.payload);
-        assert_eq!(hex_encode_digest(&tpl.sum()), hit.hash);
+        assert_eq!(tpl.payload(), hit.payload());
+        assert_eq!(crate::digest::hex_encode_digest(&tpl.sum()), hit.hash);
     }
 
     #[test]
