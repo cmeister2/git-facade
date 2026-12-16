@@ -4,11 +4,19 @@ A Rust port of [gitc0ffee](https://github.com/trichner/gitc0ffee) - a tool to fi
 
 ## Install
 
+From the repository root, install `git-facade` with both CPU solvers and the GPU solver.
+
 ```bash
-cargo install --path .
+cargo install --path ./git-facade --bin git-facade
 ```
 
-The default build includes the GPU solver. To install only the CPU solvers (`concurrent` and `singlethreaded`) without compiling wgpu, run this command from the repository root.
+To install the optional GPU timing tool separately, run this command.
+
+```bash
+cargo install --path ./git-facade --bin gpu-prefix-tester
+```
+
+For a CPU-only installation (`concurrent` and `singlethreaded`) without compiling wgpu, use this command instead.
 
 ```bash
 cargo install --path ./git-facade --bin git-facade --no-default-features
