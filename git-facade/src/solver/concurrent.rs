@@ -1,12 +1,11 @@
 //! Multi-threaded brute-force solver using rayon.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
 use crate::digest::hex_encode_digest;
-use crate::solver::template::ObjectTemplate;
+use crate::solver::template::{IncrementalHasher, ObjectTemplate};
 use crate::solver::{CommitObject, DigestPrefixSolver, HexPrefix, SolverError, has_prefix};
 
 /// Number of salts each work unit processes before returning to the pool.
@@ -46,41 +45,50 @@ impl ConcurrentSolver {
         prefix: &HexPrefix,
         chunks: std::ops::RangeInclusive<u64>,
     ) -> Result<CommitObject, SolverError> {
-        let found = Arc::new(AtomicBool::new(false));
-        let result = chunks.into_par_iter().find_map_any(|chunk_idx| {
+        let found = AtomicBool::new(false);
+        let hasher = template.incremental_hasher();
+        chunks
+            .into_par_iter()
+            .map_init(
+                || template.clone(),
+                |tpl, index| Self::search_chunk(tpl, &hasher, prefix, index, &found),
+            )
+            .find_any(Option::is_some)
+            .flatten()
+            .ok_or(SolverError::ExhaustedSalts)
+    }
+
+    /// Stop a running chunk as soon as another task reports a hit.
+    fn search_chunk(
+        tpl: &mut ObjectTemplate,
+        hasher: &IncrementalHasher,
+        prefix: &HexPrefix,
+        index: u64,
+        found: &AtomicBool,
+    ) -> Option<CommitObject> {
+        let start = index * CHUNK_SIZE;
+        let end = start.saturating_add(CHUNK_SIZE - 1);
+        for salt in start..=end {
             if found.load(Ordering::Relaxed) {
                 return None;
             }
 
-            let start = chunk_idx * CHUNK_SIZE;
-            let end = start.saturating_add(CHUNK_SIZE - 1);
+            tpl.set_salt(salt);
+            let digest = hasher.sum(tpl);
 
-            let mut tpl = template.clone();
-            let hasher = tpl.incremental_hasher();
-            for salt in start..=end {
-                if found.load(Ordering::Relaxed) {
-                    return None;
-                }
-
-                tpl.set_salt(salt);
-                let digest = hasher.sum(&tpl);
-
-                if has_prefix(&digest, prefix) {
-                    found.store(true, Ordering::Relaxed);
-                    let hex_digest = hex_encode_digest(&digest);
-                    return Some(CommitObject {
-                        salt,
-                        raw: tpl.bytes.clone(),
-                        payload: tpl.payload().to_vec(),
-                        hash: hex_digest,
-                    });
-                }
+            if has_prefix(&digest, prefix) {
+                found.store(true, Ordering::Relaxed);
+                let hex_digest = hex_encode_digest(&digest);
+                return Some(CommitObject {
+                    salt,
+                    raw: tpl.bytes.clone(),
+                    payload: tpl.payload().to_vec(),
+                    hash: hex_digest,
+                });
             }
+        }
 
-            None
-        });
-
-        result.ok_or(SolverError::ExhaustedSalts)
+        None
     }
 }
 
@@ -96,6 +104,20 @@ mod tests {
         \n\
         Initial commit\n\
         36abde0100000000";
+
+    #[test]
+    fn hit_cancels_other_chunks_before_they_write() {
+        let obj = parse_git_commit_object(RAW_HEADER_AND_BODY_OBJECT.as_bytes()).unwrap();
+        let mut tpl = prepare_template(&obj).unwrap();
+        let hasher = tpl.incremental_hasher();
+        let prefix = HexPrefix::full(&tpl.sum().0);
+        let found = AtomicBool::new(false);
+        let hit = ConcurrentSolver::search_chunk(&mut tpl, &hasher, &prefix, 0, &found).unwrap();
+        assert!(found.load(Ordering::Relaxed));
+        assert!(ConcurrentSolver::search_chunk(&mut tpl, &hasher, &prefix, 1, &found).is_none());
+        assert_eq!(tpl.payload(), hit.payload);
+        assert_eq!(hex_encode_digest(&tpl.sum()), hit.hash);
+    }
 
     #[test]
     fn last_chunk_includes_max() {
@@ -155,5 +177,30 @@ mod tests {
             "expected hash to start with cafe00, got {}",
             hash_str
         );
+    }
+    /// Compare fixed work on a normal commit and one with a large signed template.
+    #[test]
+    #[ignore = "timing benchmark, run in release mode"]
+    fn fixed_work() {
+        let short = parse_git_commit_object(RAW_HEADER_AND_BODY_OBJECT.as_bytes()).unwrap();
+        let mut large =
+            parse_git_commit_object(include_bytes!("../../tests/fixtures/signed.commit")).unwrap();
+        // Model a large signed commit by expanding the immutable prefix.
+        large.headers.insert(
+            1,
+            crate::commit::Header {
+                value: format!("extra {}", "x".repeat(256 * 1024)),
+            },
+        );
+        let prefix = HexPrefix::full(&[0xff; 20]);
+        let chunks = 1024;
+        for (name, commit) in [("short", short), ("large", large)] {
+            let tpl = prepare_template(&commit).unwrap();
+            let start = std::time::Instant::now();
+            let result = ConcurrentSolver::search_chunks(&tpl, &prefix, 0..=chunks - 1);
+            let rate = (chunks * CHUNK_SIZE) as f64 / start.elapsed().as_secs_f64();
+            assert!(matches!(result, Err(SolverError::ExhaustedSalts)));
+            println!("{name} {rate:.0} hashes/s");
+        }
     }
 }
