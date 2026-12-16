@@ -194,6 +194,11 @@ impl GpuSha1 {
     /// Returns [`GpuError::NoAdapter`] if no GPU is available.
     /// Returns [`GpuError::RequestDeviceFailed`] if device creation fails.
     pub fn new() -> Result<Self, GpuError> {
+        Self::with_features(wgpu::Features::empty())
+    }
+
+    /// Request timestamp queries only for the dispatch benchmark.
+    fn with_features(required_features: wgpu::Features) -> Result<Self, GpuError> {
         let instance = wgpu::Instance::default();
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -210,6 +215,7 @@ impl GpuSha1 {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("wgpu-sha1"),
+            required_features,
             ..Default::default()
         }))
         .map_err(|e| GpuError::RequestDeviceFailed(e.to_string()))?;
@@ -582,7 +588,7 @@ impl GpuSha1 {
 
         self.queue.submit(Some(encoder.finish()));
 
-        let result_data = read_buffer::<FindResultData>(&self.device, &staging_buf)?;
+        let result_data = read_buffer::<FindResultData>(&self.device, &staging_buf, None)?;
 
         if result_data.found != 0 {
             let salt = (result_data.salt_hi as u64) << 32 | result_data.salt_lo as u64;
@@ -752,10 +758,25 @@ impl GpuPrefixSearch<'_> {
     ///
     /// Returns a [`GpuError`] if the GPU dispatch or readback fails.
     pub fn find_prefix(&self, salt_base: u64) -> Result<Option<FindResult>, GpuError> {
+        let index = self.submit(salt_base, None);
+        self.read_result(Some(index))
+    }
+
+    /// Submit a batch without waiting for its result. Each pending batch needs its own buffers.
+    fn submit(
+        &self,
+        salt_base: u64,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> wgpu::SubmissionIndex {
+        // A final partial batch must stop at u64::MAX.
+        let batch_size = (u64::MAX - salt_base)
+            .saturating_add(1)
+            .min(u64::from(self.params.batch_size)) as u32;
         let params = Params {
+            batch_size,
             salt_base_lo: salt_base as u32,
             salt_base_hi: (salt_base >> 32) as u32,
-            high: common_high(salt_base, self.params.batch_size),
+            high: common_high(salt_base, batch_size),
             ..self.params
         };
         self.gpu
@@ -781,7 +802,7 @@ impl GpuPrefixSearch<'_> {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("find_prefix_reused"),
-                timestamp_writes: None,
+                timestamp_writes,
             });
             pass.set_pipeline(&self.gpu.find_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
@@ -796,9 +817,16 @@ impl GpuPrefixSearch<'_> {
             std::mem::size_of::<FindResultData>() as u64,
         );
 
-        self.gpu.queue.submit(Some(encoder.finish()));
+        self.gpu.queue.submit(Some(encoder.finish()))
+    }
 
-        let result_data = read_buffer::<FindResultData>(&self.gpu.device, &self.staging_buf)?;
+    /// Read the result once the requested submission completes.
+    fn read_result(
+        &self,
+        submission: Option<wgpu::SubmissionIndex>,
+    ) -> Result<Option<FindResult>, GpuError> {
+        let result_data =
+            read_buffer::<FindResultData>(&self.gpu.device, &self.staging_buf, submission)?;
 
         if result_data.found != 0 {
             let salt = (result_data.salt_hi as u64) << 32 | result_data.salt_lo as u64;
@@ -889,13 +917,22 @@ fn sha1_compress_cpu(state: &mut [u32; 5], block: &[u8]) {
 }
 
 /// Reads a single `T` from a mappable buffer.
-fn read_buffer<T: Pod>(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<T, GpuError> {
+fn read_buffer<T: Pod>(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    submission_index: Option<wgpu::SubmissionIndex>,
+) -> Result<T, GpuError> {
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         tx.send(result).ok();
     });
-    device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index,
+            timeout: None,
+        })
+        .map_err(|e| GpuError::Other(format!("GPU poll failed: {e}")))?;
     rx.recv()
         .map_err(|e| GpuError::Other(format!("buffer map recv failed: {}", e)))?
         .map_err(|e| GpuError::Other(format!("buffer map failed: {}", e)))?;
@@ -932,3 +969,6 @@ fn read_buffer_vec<T: Pod>(
     buffer.unmap();
     result
 }
+
+#[cfg(test)]
+mod overlap;

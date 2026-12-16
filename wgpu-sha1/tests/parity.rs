@@ -253,3 +253,17 @@ fn fixed_high_digits_match_cpu() {
         assert_eq!(search.find_prefix(base).unwrap().unwrap().salt, target);
     }
 }
+
+#[test]
+fn final_batch_stops_at_max_without_wrapping() {
+    let Some(gpu) = gpu() else { return };
+    let (bytes, offset) = make_test_template();
+    let template = GpuTemplate::from_bytes(&bytes, offset);
+    let base = u64::MAX - 5;
+    for target in [u64::MAX, 0] {
+        let digest = cpu_sha1(&make_template_with_salt(&bytes, offset, target));
+        let search = gpu.create_prefix_search(&template, &digest, false, 128);
+        let found = search.find_prefix(base).unwrap().map(|hit| hit.salt);
+        assert_eq!(found, (target == u64::MAX).then_some(target));
+    }
+}
