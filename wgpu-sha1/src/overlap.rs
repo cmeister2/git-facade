@@ -45,7 +45,7 @@ fn run(
         let Some((slot, base, index)) = pending.pop_front() else {
             return (timer.elapsed(), None);
         };
-        if let Some(hit) = slot.read_result(Some(index)).unwrap() {
+        if let Some(hit) = slot.read_result(index).unwrap() {
             assert!((base..=base.saturating_add(BATCH - 1)).contains(&hit.salt));
             assert_eq!(&digest(data, hit.salt), target);
             let elapsed = timer.elapsed();
