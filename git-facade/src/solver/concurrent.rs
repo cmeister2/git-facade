@@ -35,21 +35,29 @@ impl DigestPrefixSolver for ConcurrentSolver {
         prefix: &HexPrefix,
     ) -> Result<CommitObject, SolverError> {
         prefix.validate()?;
+        Self::search_chunks(template, prefix, 0..=u64::MAX / CHUNK_SIZE)
+    }
+}
+
+impl ConcurrentSolver {
+    /// Searches whole chunks, including both endpoints of the last chunk.
+    fn search_chunks(
+        template: &ObjectTemplate,
+        prefix: &HexPrefix,
+        chunks: std::ops::RangeInclusive<u64>,
+    ) -> Result<CommitObject, SolverError> {
         let found = Arc::new(AtomicBool::new(false));
-
-        let num_chunks = (u64::MAX / CHUNK_SIZE) + 1;
-
-        let result = (0..num_chunks).into_par_iter().find_map_any(|chunk_idx| {
+        let result = chunks.into_par_iter().find_map_any(|chunk_idx| {
             if found.load(Ordering::Relaxed) {
                 return None;
             }
 
-            let start = chunk_idx.saturating_mul(CHUNK_SIZE);
-            let end = start.saturating_add(CHUNK_SIZE);
+            let start = chunk_idx * CHUNK_SIZE;
+            let end = start.saturating_add(CHUNK_SIZE - 1);
 
             let mut tpl = template.clone();
             let hasher = tpl.incremental_hasher();
-            for salt in start..end {
+            for salt in start..=end {
                 if found.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -88,6 +96,17 @@ mod tests {
         \n\
         Initial commit\n\
         36abde0100000000";
+
+    #[test]
+    fn last_chunk_includes_max() {
+        let obj = parse_git_commit_object(RAW_HEADER_AND_BODY_OBJECT.as_bytes()).unwrap();
+        let mut tpl = prepare_template(&obj).unwrap();
+        tpl.set_salt(u64::MAX);
+        let prefix = HexPrefix::full(&tpl.sum().0);
+        let last = u64::MAX / CHUNK_SIZE;
+        let result = ConcurrentSolver::search_chunks(&tpl, &prefix, last..=last).unwrap();
+        assert_eq!(result.salt, u64::MAX);
+    }
 
     #[test]
     fn test_concurrent_solve_short_prefix() {
