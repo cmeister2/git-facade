@@ -25,11 +25,11 @@ pub struct Object {
 ///
 /// # Errors
 ///
-/// Returns an error if headers cannot be parsed or the commit message is empty.
+/// Returns an error if the headers or their blank separator cannot be parsed.
 pub fn parse_git_commit_object(object_payload: &[u8]) -> Result<Object, String> {
     let mut pos = 0;
     let headers = parse_headers(object_payload, &mut pos)?;
-    let message = parse_commit_message(&object_payload[pos..])?;
+    let message = object_payload[pos..].to_vec();
 
     Ok(Object {
         object_type: "commit".to_string(),
@@ -90,14 +90,6 @@ fn parse_next_header(data: &[u8], pos: &mut usize) -> Result<Option<Header>, Str
     Ok(Some(Header { value }))
 }
 
-/// Extracts the commit message from the remaining data after headers.
-fn parse_commit_message(data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.is_empty() {
-        return Err("empty commit message".to_string());
-    }
-    Ok(data.to_vec())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,10 +126,20 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_empty_message_fails() {
-        let data = b"tree abc123\n\n";
-        let result = parse_git_commit_object(data);
-        assert!(result.is_err());
+    fn empty_message_survives_salting() {
+        let commit = parse_git_commit_object(b"tree abc123\n\n").unwrap();
+        assert!(commit.message.is_empty());
+        let mut template = crate::solver::template::prepare_template(&commit).unwrap();
+        template.set_salt(1);
+        assert_eq!(
+            template.payload(),
+            b"tree abc123\nfacadesalt 0000000000000001\n\n"
+        );
+    }
+
+    #[test]
+    fn missing_separator_fails() {
+        assert!(parse_git_commit_object(b"tree abc123\n").is_err());
     }
 
     #[test]
